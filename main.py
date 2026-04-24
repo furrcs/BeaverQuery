@@ -3,6 +3,8 @@ import random
 import re
 import sqlite3
 import threading
+import json
+import numpy as np
 from datetime import datetime, timedelta
 import time as t
 import tkinter as tk
@@ -113,12 +115,6 @@ class QueryHistory:
         self.conn.commit()
         return cursor.lastrowid
 
-    def get_reports(self):
-        cursor = self.conn.cursor()
-        cursor.execute("SELECT * FROM saved_reports ORDER BY created_at DESC")
-        return cursor.fetchall()
-
-
 class DriveeApp:
     def __init__(self, root):
         self.root = root
@@ -188,9 +184,6 @@ class DriveeApp:
         
         tk.Button(frame_top, text="История", command=self.show_history,
                  bg="#FF9800", fg="white").pack(side=tk.LEFT, padx=5)
-        
-        tk.Button(frame_top, text="Отчёты", command=self.show_saved_reports,
-                 bg="#2196F3", fg="white").pack(side=tk.LEFT, padx=5)
         
         self.load_database('data.db')
         
@@ -317,25 +310,6 @@ class DriveeApp:
         cursor.execute("SELECT timestamp, question, rows_returned, confidence, execution_time FROM queries ORDER BY timestamp DESC LIMIT 100")
         for row in cursor.fetchall():
             tree.insert("", "end", values=row)
-
-    def show_saved_reports(self):
-        win = tk.Toplevel(self.root)
-        win.title("Сохранённые отчёты")
-        win.geometry("800x400")
-        
-        tree = ttk.Treeview(win, columns=("name", "question", "created"), show='headings')
-        tree.heading("name", text="Название")
-        tree.heading("question", text="Вопрос")
-        tree.heading("created", text="Создан")
-        
-        tree.column("name", width=200)
-        tree.column("question", width=400)
-        tree.column("created", width=150)
-        
-        tree.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
-        
-        for report in self.history.get_reports():
-            tree.insert("", "end", values=(report[1], report[2], report[5]))
 
     def process_question(self):
         question = self.entry.get().strip()
@@ -487,31 +461,33 @@ class DriveeApp:
                 
             else:
                 n = len(df)
+
+                x_pos = np.arange(n) * 1.5
+
+                bar_width = 0.6
                 
-                if n <= 5:
-                    bar_width = 0.4
-                elif n <= 10:
-                    bar_width = 0.6
-                else:
-                    bar_width = 0.8
+                bars = self.ax.bar(x_pos, df[y_col], width=bar_width, color='#4CAF50', alpha=0.8, edgecolor='white', linewidth=0.5)
 
-                import numpy as np
-                x_pos = np.arange(n)
-                bars = self.ax.bar(x_pos, df[y_col], width=bar_width, color='#4CAF50', alpha=0.8)
-
-                labels = [str(v)[:15] for v in df[x_col]]
+                labels = [str(v)[:12] for v in df[x_col]]
                 self.ax.set_xticks(x_pos)
-                self.ax.set_xticklabels(labels, rotation=45, ha='right', fontsize=9)
+                self.ax.set_xticklabels(labels, rotation=0, ha='center', fontsize=10)
 
-                for bar in bars:
+                y_max = max(df[y_col])
+                for i, bar in enumerate(bars):
                     height = bar.get_height()
                     if height > 0:
-                        self.ax.text(bar.get_x() + bar.get_width()/2., height + height*0.02,
-                                f'{height:,.0f}', ha='center', va='bottom', fontsize=9)
+                        self.ax.text(x_pos[i], height + y_max * 0.05,
+                                f'{height:,.0f}', ha='center', va='bottom', fontsize=10, fontweight='bold')
                 
-                self.ax.set_title("Сравнение", fontsize=14, fontweight='bold')
+                self.ax.set_title("Сравнение", fontsize=14, fontweight='bold', pad=20)
+                self.ax.set_ylim(0, y_max * 1.3)
+                self.ax.set_ylabel(y_col, fontsize=10)
 
-                self.ax.set_ylim(0, max(df[y_col]) * 1.2)
+                self.ax.spines['top'].set_visible(False)
+                self.ax.spines['right'].set_visible(False)
+
+                self.ax.yaxis.grid(True, alpha=0.3)
+                self.ax.set_axisbelow(True)
             
             self.ax.set_ylabel(y_col, fontsize=10)
             self.figure.tight_layout(pad=3.0)
@@ -634,7 +610,6 @@ def ask_ollama(question, db_schema, tables, table_columns, db_path):
         json_str = re.sub(r'([{,])\s*([a-z_]+)\s*:', r'\1"\2":', json_str)
         
         try:
-            import json
             result = json.loads(json_str)
         except:
             result = {
@@ -795,22 +770,28 @@ def smart_sql_generator(user_question, tables, table_columns):
     elif any(word in q_lower for word in ['отмен', 'cancel']):
         status_col = next((c for c in columns if 'status' in c.lower()), None)
         if status_col:
-            if any(word in q_lower for word in ['город', 'city']):
+            city_in_question = None
+            for city in ['Москв', 'СПБ', 'Казан', 'Сочи', 'Новосиб']:
+                if city.lower() in q_lower:
+                    city_in_question = city
+                    break
+            
+            if city_in_question and any(word in q_lower for word in ['город', 'city']):
+                city_col = next((c for c in columns if 'city' in c.lower()), columns[0])
+                sql = f"SELECT COUNT(*) as total FROM {target_table} WHERE {status_col} = 'cancelled' AND {city_col} LIKE '%{city_in_question}%'"
+                explanation = f"Я понял тебя так: отмены в {city_in_question}"
+            elif any(word in q_lower for word in ['город', 'city']):
                 city_col = next((c for c in columns if 'city' in c.lower()), columns[0])
                 sql = f"SELECT {city_col}, COUNT(*) as cancellations FROM {target_table} WHERE {status_col} = 'cancelled' GROUP BY {city_col} ORDER BY cancellations DESC"
                 explanation = "Я понял тебя так: отмены по городам"
             else:
-                sql = f"SELECT COUNT(*) as total_cancelled FROM {target_table} WHERE {status_col} = 'cancelled'"
+                sql = f"SELECT COUNT(*) as total FROM {target_table} WHERE {status_col} = 'cancelled'"
                 explanation = "Я понял тебя так: общее количество отмен"
         else:
             sql = f"SELECT * FROM {target_table} LIMIT 20"
             explanation = f"Я понял тебя так: данные из {target_table}"
         
         return {"explanation": explanation, "sql": clean_sql(sql), "chart_type": "bar", "confidence": 85, "source": "smart_rules"}
-    
-    else:
-        sql = f"SELECT * FROM {target_table} LIMIT 20"
-        return {"explanation": f"Я понял тебя так: данные из {target_table}", "sql": clean_sql(sql), "chart_type": "bar", "confidence": 60, "source": "smart_rules"}
 
 def extract_db_schema(db_path):
     conn = sqlite3.connect(db_path)
